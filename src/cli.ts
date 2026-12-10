@@ -65,7 +65,7 @@ export interface ParsedArgs {
   version: boolean;
 }
 
-const CLI_VERSION = '1.1.0';
+const CLI_VERSION = '1.2.0';
 
 function getOut(opts?: CliOptions): (msg: string) => void {
   return opts?.stdout || ((msg: string) => console.log(msg));

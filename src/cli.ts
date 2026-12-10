@@ -2,7 +2,7 @@
  * Command-line interface for OnlyDNS API (@onlydns/cli).
  *
  * Provides real-world testing capabilities and an intuitive interface for basic
- * domain, DNS record, DNSSEC, and TSIG management.
+ * domain, DNS record, zone history, DNSSEC, and TSIG management.
  */
 
 import {
@@ -14,9 +14,12 @@ import {
   APIError,
   DNSSECKeyAlgorithm,
   DNSSECKeyDigestType,
+  diffRecords,
 } from '@onlydns/sdk';
 import type {
+  DNSHistoryPoint,
   DNSRecord,
+  RecordDiff,
   DNSSECStatus,
   TsigKey,
   DomainTsigPermissions,
@@ -43,6 +46,10 @@ export interface CliOptions {
   timeout?: number;
   stdout?: (msg: string) => void;
   stderr?: (msg: string) => void;
+  /** Whether a person can answer prompts (default: stdin and stdout are terminals). */
+  interactive?: boolean;
+  /** Ask a question and return the answer (default: read a line from stdin). */
+  prompt?: (question: string) => Promise<string>;
 }
 
 export interface ParsedArgs {
@@ -58,7 +65,7 @@ export interface ParsedArgs {
   version: boolean;
 }
 
-const CLI_VERSION = '1.0.5';
+const CLI_VERSION = '1.1.0';
 
 function getOut(opts?: CliOptions): (msg: string) => void {
   return opts?.stdout || ((msg: string) => console.log(msg));
@@ -512,6 +519,179 @@ export async function cmdRecords(args: ParsedArgs, opts?: CliOptions): Promise<n
   }
 
   err(`Error: Unknown records action '${action}'. Available actions: list, add, update, remove, find`);
+  return 2;
+}
+
+function pad2(n: number): string {
+  return String(n).padStart(2, '0');
+}
+
+/** Formats an ISO 8601 timestamp as local time: "2026-12-10 09:00:00 +01:00". */
+export function formatLocalTime(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso);
+  const off = -d.getTimezoneOffset();
+  const sign = off >= 0 ? '+' : '-';
+  const abs = Math.abs(off);
+  return (
+    `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ` +
+    `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())} ` +
+    `${sign}${pad2(Math.floor(abs / 60))}:${pad2(abs % 60)}`
+  );
+}
+
+export function formatHistoryTable(points: DNSHistoryPoint[]): string {
+  if (!points || points.length === 0) {
+    return 'No saved versions.';
+  }
+  const lines = [`${'SAVED (LOCAL TIME)'.padEnd(27)} ${'SERIAL'.padEnd(12)} HISTORY ID`, '-'.repeat(80)];
+  for (const p of points) {
+    lines.push(`${formatLocalTime(p.createdAt).padEnd(27)} ${String(p.serial).padEnd(12)} ${p.historyId}`);
+  }
+  return lines.join('\n');
+}
+
+function recordLine(r: DNSRecord): string {
+  return `${r.name} ${r.type} ${r.ttl} ${[...(r.records || [])].map(String).sort().join(', ')}`;
+}
+
+/** Formats a record diff as +/-/~ lines, one per record set. */
+export function formatRecordDiff(diff: RecordDiff): string {
+  if (diff.added.length === 0 && diff.removed.length === 0 && diff.changed.length === 0) {
+    return 'No differences.';
+  }
+  const lines: string[] = [];
+  for (const r of diff.added) lines.push(`+ ${recordLine(r)}`);
+  for (const r of diff.removed) lines.push(`- ${recordLine(r)}`);
+  for (const c of diff.changed) {
+    lines.push(`~ ${recordLine(c.before)}`);
+    lines.push(`  -> ${recordLine(c.after)}`);
+  }
+  lines.push(`(${diff.added.length} added, ${diff.removed.length} removed, ${diff.changed.length} changed)`);
+  return lines.join('\n');
+}
+
+function historyErrorMessage(error: unknown): string | null {
+  if (!(error instanceof APIError)) return null;
+  if (error.statusCode === 403) {
+    return (
+      'Zone history refused: it is not included in your package, the version is older than your ' +
+      'package keeps, your token lacks the needed scope, or the account is suspended.'
+    );
+  }
+  if (error.statusCode === 409) {
+    return 'This version has no records, so it cannot be restored.';
+  }
+  return null;
+}
+
+async function defaultPrompt(question: string): Promise<string> {
+  const { createInterface } = await import('node:readline/promises');
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    return await rl.question(question);
+  } finally {
+    rl.close();
+  }
+}
+
+export async function cmdHistory(args: ParsedArgs, opts?: CliOptions): Promise<number> {
+  const out = getOut(opts);
+  const err = getErr(opts);
+  const action = args.action;
+
+  if (!action) {
+    err('Error: Please specify a history action (list, show, diff, restore). Usage: onlydns history <action> <domain> [options]');
+    return 2;
+  }
+
+  const domain = (args.positionals[0] || (args.options.domain as string | undefined) || '').trim();
+  if (!domain) {
+    err(`Error: Domain name is required. Usage: onlydns history ${action} <domain>${action === 'list' ? '' : ' <historyId>'}`);
+    return 2;
+  }
+  const historyId = (args.positionals[1] || '').trim();
+  if (['show', 'diff', 'restore'].includes(action) && !historyId) {
+    err(`Error: History ID is required. Usage: onlydns history ${action} ${domain} <historyId> (see 'onlydns history list ${domain}')`);
+    return 2;
+  }
+
+  const client = createClient(args, opts);
+
+  try {
+    if (action === 'list') {
+      const points = await client.listHistory(domain, {
+        offset: args.options.offset as number | undefined,
+        limit: args.options.limit as number | undefined,
+      });
+      out(args.json ? JSON.stringify(points, null, 2) : formatHistoryTable(points));
+      return 0;
+    }
+
+    if (action === 'show') {
+      const records = await client.getHistoryRecords(domain, historyId);
+      out(args.json ? JSON.stringify(records, null, 2) : formatRecordsTable(records));
+      return 0;
+    }
+
+    if (action === 'diff') {
+      const against = typeof args.options.against === 'string' ? args.options.against : undefined;
+      const target = await client.getHistoryRecords(domain, historyId);
+      const base = against ? await client.getHistoryRecords(domain, against) : await client.getRecords(domain);
+      const diff = diffRecords(base, target);
+      if (args.json) {
+        out(JSON.stringify(diff, null, 2));
+      } else {
+        out(`Changes from ${against ? `version ${against}` : 'the current records'} to version ${historyId}:`);
+        out(formatRecordDiff(diff));
+      }
+      return 0;
+    }
+
+    if (action === 'restore') {
+      const yes = args.options.yes === true;
+      const interactive = opts?.interactive ?? Boolean(process.stdin.isTTY && process.stdout.isTTY);
+      if (!yes && !interactive) {
+        err('Error: Refusing to restore without confirmation. Run in a terminal or pass --yes.');
+        return 1;
+      }
+
+      if (!yes) {
+        const [points, current, target] = await Promise.all([
+          client.listHistory(domain, { limit: 1000 }),
+          client.getRecords(domain),
+          client.getHistoryRecords(domain, historyId),
+        ]);
+        const point = points.find((p) => p.historyId === historyId);
+        out(`Restoring will make these changes to '${domain}':`);
+        out(formatRecordDiff(diffRecords(current, target)));
+        const when = point
+          ? `serial ${point.serial} saved at ${formatLocalTime(point.createdAt)}`
+          : `version ${historyId}`;
+        const answer = await (opts?.prompt ?? defaultPrompt)(`Restore ${domain} to ${when}? [y/N] `);
+        if (!['y', 'yes'].includes(answer.trim().toLowerCase())) {
+          out('Restore cancelled.');
+          return 1;
+        }
+      }
+
+      await client.restoreHistory(domain, historyId);
+      if (args.json) {
+        out(JSON.stringify({ status: 'ok', domain, restored: historyId }));
+      } else {
+        out(`Restored '${domain}' to version ${historyId}.`);
+        out('A new history version will appear once the change is published.');
+      }
+      return 0;
+    }
+  } catch (error: unknown) {
+    const message = historyErrorMessage(error);
+    if (message === null) throw error;
+    err(`Error: ${message}`);
+    return 1;
+  }
+
+  err(`Error: Unknown history action '${action}'. Available actions: list, show, diff, restore`);
   return 2;
 }
 
@@ -1251,6 +1431,22 @@ export function parseArgs(rawArgs: string[]): ParsedArgs {
       continue;
     }
 
+    if (arg === '--against') {
+      result.options.against = rawArgs[i + 1];
+      i += 2;
+      continue;
+    }
+    if (arg.startsWith('--against=')) {
+      result.options.against = arg.slice('--against='.length);
+      i++;
+      continue;
+    }
+    if (arg === '--yes' || arg === '-y') {
+      result.options.yes = true;
+      i++;
+      continue;
+    }
+
     if (arg === '--offset') {
       result.options.offset = parseInt(rawArgs[i + 1], 10);
       i += 2;
@@ -1447,7 +1643,7 @@ export function parseArgs(rawArgs: string[]): ParsedArgs {
     // Positional arguments
     if (!result.command) {
       result.command = arg;
-    } else if (!result.action && ['domains', 'records', 'dnssec', 'tsig', 'config', 'users', 'tokens', 'account'].includes(result.command)) {
+    } else if (!result.action && ['domains', 'records', 'history', 'dnssec', 'tsig', 'config', 'users', 'tokens', 'account'].includes(result.command)) {
       result.action = arg;
     } else {
       result.positionals.push(arg);
@@ -1482,6 +1678,20 @@ commands:
   add                 Add or append values to a DNS record
   update              Replace/update all values and TTL of a DNS record
   remove              Remove an entire DNS record or a specific value from it
+`;
+  }
+
+  if (command === 'history') {
+    return `usage: onlydns history [-h] {list,show,diff,restore} ...
+
+Zone history: saved versions of a zone, taken each time its SOA serial changes
+
+commands:
+  list <domain> [--limit N] [--offset N]           List saved versions, newest first
+  show <domain> <historyId>                        Show the records of a saved version
+  diff <domain> <historyId> [--against <id>]       Changes from the current records (or another version) to this version
+  restore <domain> <historyId> [--yes]             Restore the zone to a saved version (asks for confirmation;
+                                                   without a terminal it needs --yes)
 `;
   }
 
@@ -1572,7 +1782,7 @@ Authenticate with user credentials and save a short-lived JWT token.
   }
 
   return `usage: onlydns [-h] [--api-key API_KEY] [--base-url BASE_URL] [--json] [--timeout TIMEOUT] [--version]
-               {domains,records,dnssec,tsig,users,tokens,account,login,config} ...
+               {domains,records,history,dnssec,tsig,users,tokens,account,login,config} ...
 
 Command-line interface for OnlyDNS API (onlydns.com).
 
@@ -1587,6 +1797,7 @@ options:
 commands:
   domains               Domain management (list, create)
   records               DNS record management (list, add, update, remove, find)
+  history               Zone history (list, show, diff, restore)
   dnssec                DNSSEC management (status, enable, disable)
   tsig                  TSIG key management (list, create, get, set-permissions, clear)
   users                 Portal user management (list, get, invite, delete)
@@ -1623,6 +1834,8 @@ export async function runCli(argv: string[], opts?: CliOptions): Promise<number>
         return await cmdDomains(args, opts);
       case 'records':
         return await cmdRecords(args, opts);
+      case 'history':
+        return await cmdHistory(args, opts);
       case 'dnssec':
         return await cmdDnssec(args, opts);
       case 'tsig':
@@ -1638,7 +1851,7 @@ export async function runCli(argv: string[], opts?: CliOptions): Promise<number>
       case 'config':
         return await cmdConfig(args, opts);
       default:
-        err(`Error: Unknown command '${args.command}'. Available commands: domains, records, dnssec, tsig, users, tokens, account, login, config`);
+        err(`Error: Unknown command '${args.command}'. Available commands: domains, records, history, dnssec, tsig, users, tokens, account, login, config`);
         out(showHelp());
         return 2;
     }

@@ -945,14 +945,36 @@ test('CLI history commands list, show and diff with mocked responses', async () 
 
     const capDiff = createCapture();
     assert.equal(await runCli(['-k', 't', 'history', 'diff', 'example.com', 'h1'], capDiff), 0);
-    assert.match(capDiff.getStdout(), /\+ old\.example\.com\. A 300 192\.0\.2\.9/);
-    assert.match(capDiff.getStdout(), /~ www\.example\.com\. A 300 192\.0\.2\.2\n {2}-> www\.example\.com\. A 300 192\.0\.2\.1/);
+    const diffText = capDiff.getStdout();
+    assert.match(diffText, /Changes made to 'example\.com' since version h1:/);
+    assert.match(diffText, /Deleted since this version \(restoring adds them back\):\n {2}- old\.example\.com\. A 300 192\.0\.2\.9/);
+    assert.match(diffText, /Changed since this version \(restoring changes them back\):\n {2}~ www\.example\.com\. A\n {6}now: +300 192\.0\.2\.2\n {6}this version: 300 192\.0\.2\.1/);
+    assert.doesNotMatch(diffText, /Added since/);
+    assert.match(diffText, /\(0 added, 1 deleted, 1 changed since this version\)/);
+
+    const capDiffJson = createCapture();
+    assert.equal(await runCli(['-k', 't', '--json', 'history', 'diff', 'example.com', 'h1'], capDiffJson), 0);
+    const diffJson = JSON.parse(capDiffJson.getStdout());
+    assert.equal(diffJson.from, 'h1');
+    assert.equal(diffJson.to, 'current records');
+    assert.deepEqual(diffJson.deleted.map((r) => r.name), ['old.example.com.']);
+    assert.deepEqual(diffJson.changed[0].from.records, ['192.0.2.1']);
+    assert.deepEqual(diffJson.changed[0].to.records, ['192.0.2.2']);
+    assert.match(diffJson.restoring, /deletes the record sets added since/);
 
     const capAgainst = createCapture();
     assert.equal(await runCli(['-k', 't', '--json', 'history', 'diff', 'example.com', 'h1', '--against', 'h2'], capAgainst), 0);
     const diff = JSON.parse(capAgainst.getStdout());
-    assert.deepEqual(diff.added.map((r) => r.name), ['old.example.com.']);
+    assert.equal(diff.to, 'h2');
+    assert.deepEqual(diff.deleted.map((r) => r.name), ['old.example.com.']);
+    assert.equal(diff.added.length, 0);
     assert.equal(diff.changed.length, 0);
+    assert.equal(diff.restoring, undefined);
+
+    const capAgainstText = createCapture();
+    assert.equal(await runCli(['-k', 't', 'history', 'diff', 'example.com', 'h1', '--against', 'h2'], capAgainstText), 0);
+    assert.match(capAgainstText.getStdout(), /Deleted between this version and version h2:\n {2}- old\.example\.com\./);
+    assert.doesNotMatch(capAgainstText.getStdout(), /restoring/);
 
     const capMissing = createCapture();
     assert.equal(await runCli(['-k', 't', 'history', 'show', 'example.com'], capMissing), 2);
@@ -998,7 +1020,8 @@ test('CLI history restore asks for confirmation and refuses without a terminal',
     });
     assert.equal(no, 1);
     assert.match(question, /Restore example\.com to serial 2026121001 saved at/);
-    assert.match(capNo.getStdout(), /~ www\.example\.com\. A 300 192\.0\.2\.2/);
+    assert.match(capNo.getStdout(), /since this version, which restoring undoes/);
+    assert.match(capNo.getStdout(), /~ www\.example\.com\. A\n {6}now: +300 192\.0\.2\.2\n {6}this version: 300 192\.0\.2\.1/);
     assert.equal(restoreCalls, 0);
 
     // Terminal, answer yes.

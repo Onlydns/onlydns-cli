@@ -551,24 +551,61 @@ export function formatHistoryTable(points: DNSHistoryPoint[]): string {
   return lines.join('\n');
 }
 
-function recordLine(r: DNSRecord): string {
-  return `${r.name} ${r.type} ${r.ttl} ${[...(r.records || [])].map(String).sort().join(', ')}`;
+function recordValues(r: DNSRecord): string {
+  return `${r.ttl} ${[...(r.records || [])].map(String).sort().join(', ')}`;
 }
 
-/** Formats a record diff as +/-/~ lines, one per record set. */
-export function formatRecordDiff(diff: RecordDiff): string {
+export const RESTORE_EFFECT =
+  'Restoring the version deletes the record sets added since, adds back the deleted ones and gives the changed ones their old values.';
+
+/**
+ * Formats the changes made since a version: `diff` is diffRecords(version, later), where later
+ * is the current records or, with `against`, another version. When comparing with the current
+ * records each group says what restoring the version would do.
+ */
+export function formatChangesSince(diff: RecordDiff, against?: string): string {
   if (diff.added.length === 0 && diff.removed.length === 0 && diff.changed.length === 0) {
-    return 'No differences.';
+    return against ? 'No differences between the two versions.' : 'No changes since this version: it matches the current records.';
   }
+  const since = against ? `between this version and version ${against}` : 'since this version';
+  const later = against ? 'other version' : 'now';
   const lines: string[] = [];
-  for (const r of diff.added) lines.push(`+ ${recordLine(r)}`);
-  for (const r of diff.removed) lines.push(`- ${recordLine(r)}`);
-  for (const c of diff.changed) {
-    lines.push(`~ ${recordLine(c.before)}`);
-    lines.push(`  -> ${recordLine(c.after)}`);
+  if (diff.added.length) {
+    lines.push(`Added ${since}${against ? '' : ' (restoring deletes them)'}:`);
+    for (const r of diff.added) lines.push(`  + ${r.name} ${r.type} ${recordValues(r)}`);
   }
-  lines.push(`(${diff.added.length} added, ${diff.removed.length} removed, ${diff.changed.length} changed)`);
+  if (diff.removed.length) {
+    lines.push(`Deleted ${since}${against ? '' : ' (restoring adds them back)'}:`);
+    for (const r of diff.removed) lines.push(`  - ${r.name} ${r.type} ${recordValues(r)}`);
+  }
+  if (diff.changed.length) {
+    lines.push(`Changed ${since}${against ? '' : ' (restoring changes them back)'}:`);
+    const width = Math.max('this version'.length, later.length) + 1;
+    for (const c of diff.changed) {
+      lines.push(`  ~ ${c.after.name} ${c.after.type}`);
+      lines.push(`      ${(later + ':').padEnd(width)} ${recordValues(c.after)}`);
+      lines.push(`      ${'this version:'.padEnd(width)} ${recordValues(c.before)}`);
+    }
+  }
+  lines.push(`(${diff.added.length} added, ${diff.removed.length} deleted, ${diff.changed.length} changed ${since})`);
   return lines.join('\n');
+}
+
+/** JSON form of the changes since a version (same shape as the MCP diff_zone_history tool). */
+export function changesSinceJson(historyId: string, diff: RecordDiff, against?: string): Record<string, unknown> {
+  return {
+    from: historyId,
+    to: against ?? 'current records',
+    added: diff.added,
+    deleted: diff.removed,
+    changed: diff.changed.map((c) => ({
+      name: c.after.name,
+      type: c.after.type,
+      from: { ttl: c.before.ttl, records: c.before.records },
+      to: { ttl: c.after.ttl, records: c.after.records },
+    })),
+    ...(against ? {} : { restoring: RESTORE_EFFECT }),
+  };
 }
 
 function historyErrorMessage(error: unknown): string | null {
@@ -636,14 +673,16 @@ export async function cmdHistory(args: ParsedArgs, opts?: CliOptions): Promise<n
 
     if (action === 'diff') {
       const against = typeof args.options.against === 'string' ? args.options.against : undefined;
-      const target = await client.getHistoryRecords(domain, historyId);
-      const base = against ? await client.getHistoryRecords(domain, against) : await client.getRecords(domain);
-      const diff = diffRecords(base, target);
+      const version = await client.getHistoryRecords(domain, historyId);
+      const later = against ? await client.getHistoryRecords(domain, against) : await client.getRecords(domain);
+      const diff = diffRecords(version, later);
       if (args.json) {
-        out(JSON.stringify(diff, null, 2));
+        out(JSON.stringify(changesSinceJson(historyId, diff, against), null, 2));
       } else {
-        out(`Changes from ${against ? `version ${against}` : 'the current records'} to version ${historyId}:`);
-        out(formatRecordDiff(diff));
+        out(against
+          ? `Changes from version ${historyId} to version ${against} of '${domain}':`
+          : `Changes made to '${domain}' since version ${historyId}:`);
+        out(formatChangesSince(diff, against));
       }
       return 0;
     }
@@ -663,8 +702,9 @@ export async function cmdHistory(args: ParsedArgs, opts?: CliOptions): Promise<n
           client.getHistoryRecords(domain, historyId),
         ]);
         const point = points.find((p) => p.historyId === historyId);
-        out(`Restoring will make these changes to '${domain}':`);
-        out(formatRecordDiff(diffRecords(current, target)));
+        const diff = diffRecords(target, current);
+        out(`Changes made to '${domain}' since this version, which restoring undoes:`);
+        out(formatChangesSince(diff));
         const when = point
           ? `serial ${point.serial} saved at ${formatLocalTime(point.createdAt)}`
           : `version ${historyId}`;
@@ -1689,7 +1729,8 @@ Zone history: saved versions of a zone, taken each time its SOA serial changes
 commands:
   list <domain> [--limit N] [--offset N]           List saved versions, newest first
   show <domain> <historyId>                        Show the records of a saved version
-  diff <domain> <historyId> [--against <id>]       Changes from the current records (or another version) to this version
+  diff <domain> <historyId> [--against <id>]       Changes made since this version and what restoring it would do
+                                                   (--against: changes from this version to another version)
   restore <domain> <historyId> [--yes]             Restore the zone to a saved version (asks for confirmation;
                                                    without a terminal it needs --yes)
 `;

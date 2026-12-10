@@ -163,7 +163,36 @@ onlydns records remove example.com --name api --type A --value 192.0.2.1
 onlydns records remove example.com --name www --type A
 ```
 
-### 3. DNSSEC
+### 3. Zone History
+
+A version of a zone is saved each time its SOA serial changes. How many
+versions and how many days are kept depends on your package.
+
+```bash
+# List saved versions, newest first
+onlydns history list example.com --limit 20
+
+# Show the records of one version
+onlydns history show example.com 0193a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b
+
+# What changed since that version, and what restoring it would do:
+# added since (restoring deletes them), deleted since (restoring adds them back),
+# changed since (restoring changes them back)
+onlydns history diff example.com 0193a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b
+# ...or the changes from one version to another
+onlydns history diff example.com 0193a1b2-... --against 0193a1b3-...
+
+# Restore it: prints the changes it undoes and asks for confirmation.
+# Without a terminal (scripts, CI) it refuses unless --yes (-y) is given.
+onlydns history restore example.com 0193a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b
+onlydns history restore example.com 0193a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b --yes
+```
+
+The version that matches the current records is not listed. A restore is never
+blocked by the daily change limit, so a broken zone can always be put back. The
+records it replaces stay in the history, so a restore can be undone the same way.
+
+### 4. DNSSEC
 
 ```bash
 # Inspect DNSSEC status and DS keys
@@ -176,7 +205,7 @@ onlydns dnssec enable example.com
 onlydns dnssec disable example.com
 ```
 
-### 4. TSIG Keys
+### 5. TSIG Keys
 
 ```bash
 # List all account TSIG keys

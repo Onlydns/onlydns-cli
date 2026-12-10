@@ -76,12 +76,12 @@ test('CLI shows version on --version or -V', async () => {
   const cap = createCapture();
   const code = await runCli(['--version'], cap);
   assert.equal(code, 0);
-  assert.match(cap.getStdout(), /@onlydns\/cli 1\.0\.5/);
+  assert.match(cap.getStdout(), /@onlydns\/cli 1\.2\.0/);
 
   const cap2 = createCapture();
   const code2 = await runCli(['-V'], cap2);
   assert.equal(code2, 0);
-  assert.match(cap2.getStdout(), /@onlydns\/cli 1\.0\.5/);
+  assert.match(cap2.getStdout(), /@onlydns\/cli 1\.2\.0/);
 });
 
 test('CLI shows help on --help or missing command', async () => {
@@ -891,6 +891,159 @@ test('CLI account commands: get account details, oidc get, oidc set, oidc test, 
     const code5 = await runCli(['--api-key', 'mock_key', 'account', 'oidc', 'delete'], cap5);
     assert.equal(code5, 0);
     assert.match(cap5.getStdout(), /Custom OIDC SSO configuration removed successfully/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('CLI history commands list, show and diff with mocked responses', async () => {
+  const originalFetch = globalThis.fetch;
+  const requests = [];
+  const json = (body, status = 200) => ({
+    status,
+    ok: status < 400,
+    statusText: 'x',
+    text: async () => JSON.stringify(body),
+    json: async () => body,
+  });
+  try {
+    globalThis.fetch = async (url, opts) => {
+      requests.push(`${opts.method} ${url}`);
+      if (url.includes('/history/h1/records')) {
+        return json([
+          { name: 'www.example.com.', type: 'A', ttl: 300, records: ['192.0.2.1'] },
+          { name: 'old.example.com.', type: 'A', ttl: 300, records: ['192.0.2.9'] },
+        ]);
+      }
+      if (url.includes('/history/h2/records')) {
+        return json([{ name: 'www.example.com.', type: 'A', ttl: 300, records: ['192.0.2.1'] }]);
+      }
+      if (url.includes('/history')) {
+        return json([
+          { historyId: 'h2', serial: 2026121002, createdAt: '2026-12-10T09:00:00.000Z' },
+          { historyId: 'h1', serial: 2026121001, createdAt: '2026-12-10T08:00:00.000Z' },
+        ]);
+      }
+      if (url.endsWith('/records')) {
+        return json([{ name: 'www.example.com.', type: 'A', ttl: 300, records: ['192.0.2.2'] }]);
+      }
+      return json({ title: 'Not Found' }, 404);
+    };
+
+    const capList = createCapture();
+    assert.equal(await runCli(['-k', 't', 'history', 'list', 'example.com', '--limit', '5', '--offset', '2'], capList), 0);
+    assert.match(requests.at(-1), /\/dns\/example\.com\/history\?offset=2&limit=5$/);
+    assert.match(capList.getStdout(), /2026121002\s+h2/);
+
+    const capListJson = createCapture();
+    assert.equal(await runCli(['-k', 't', '--json', 'history', 'list', 'example.com'], capListJson), 0);
+    assert.equal(JSON.parse(capListJson.getStdout())[1].historyId, 'h1');
+
+    const capShow = createCapture();
+    assert.equal(await runCli(['-k', 't', 'history', 'show', 'example.com', 'h1'], capShow), 0);
+    assert.match(capShow.getStdout(), /old\.example\.com\./);
+
+    const capDiff = createCapture();
+    assert.equal(await runCli(['-k', 't', 'history', 'diff', 'example.com', 'h1'], capDiff), 0);
+    const diffText = capDiff.getStdout();
+    assert.match(diffText, /Changes made to 'example\.com' since version h1:/);
+    assert.match(diffText, /Deleted since this version \(restoring adds them back\):\n {2}- old\.example\.com\. A 300 192\.0\.2\.9/);
+    assert.match(diffText, /Changed since this version \(restoring changes them back\):\n {2}~ www\.example\.com\. A\n {6}now: +300 192\.0\.2\.2\n {6}this version: 300 192\.0\.2\.1/);
+    assert.doesNotMatch(diffText, /Added since/);
+    assert.match(diffText, /\(0 added, 1 deleted, 1 changed since this version\)/);
+
+    const capDiffJson = createCapture();
+    assert.equal(await runCli(['-k', 't', '--json', 'history', 'diff', 'example.com', 'h1'], capDiffJson), 0);
+    const diffJson = JSON.parse(capDiffJson.getStdout());
+    assert.equal(diffJson.from, 'h1');
+    assert.equal(diffJson.to, 'current records');
+    assert.deepEqual(diffJson.deleted.map((r) => r.name), ['old.example.com.']);
+    assert.deepEqual(diffJson.changed[0].from.records, ['192.0.2.1']);
+    assert.deepEqual(diffJson.changed[0].to.records, ['192.0.2.2']);
+    assert.match(diffJson.restoring, /deletes the record sets added since/);
+
+    const capAgainst = createCapture();
+    assert.equal(await runCli(['-k', 't', '--json', 'history', 'diff', 'example.com', 'h1', '--against', 'h2'], capAgainst), 0);
+    const diff = JSON.parse(capAgainst.getStdout());
+    assert.equal(diff.to, 'h2');
+    assert.deepEqual(diff.deleted.map((r) => r.name), ['old.example.com.']);
+    assert.equal(diff.added.length, 0);
+    assert.equal(diff.changed.length, 0);
+    assert.equal(diff.restoring, undefined);
+
+    const capAgainstText = createCapture();
+    assert.equal(await runCli(['-k', 't', 'history', 'diff', 'example.com', 'h1', '--against', 'h2'], capAgainstText), 0);
+    assert.match(capAgainstText.getStdout(), /Deleted between this version and version h2:\n {2}- old\.example\.com\./);
+    assert.doesNotMatch(capAgainstText.getStdout(), /restoring/);
+
+    const capMissing = createCapture();
+    assert.equal(await runCli(['-k', 't', 'history', 'show', 'example.com'], capMissing), 2);
+    assert.match(capMissing.getStderr(), /History ID is required/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('CLI history restore asks for confirmation and refuses without a terminal', async () => {
+  const originalFetch = globalThis.fetch;
+  let restoreCalls = 0;
+  let restoreStatus = 204;
+  try {
+    globalThis.fetch = async (url, opts) => {
+      if (opts.method === 'POST' && url.endsWith('/history/h1/restore')) {
+        restoreCalls++;
+        if (restoreStatus === 204) return { status: 204, ok: true, text: async () => '' };
+        return { status: restoreStatus, ok: false, statusText: 'x', json: async () => ({ title: 'refused' }) };
+      }
+      if (url.includes('/history/h1/records')) {
+        return { status: 200, ok: true, text: async () => JSON.stringify([{ name: 'www.example.com.', type: 'A', ttl: 300, records: ['192.0.2.1'] }]) };
+      }
+      if (url.includes('/history')) {
+        return { status: 200, ok: true, text: async () => JSON.stringify([{ historyId: 'h1', serial: 2026121001, createdAt: '2026-12-10T08:00:00.000Z' }]) };
+      }
+      return { status: 200, ok: true, text: async () => JSON.stringify([{ name: 'www.example.com.', type: 'A', ttl: 300, records: ['192.0.2.2'] }]) };
+    };
+
+    // No terminal, no --yes: refuse.
+    const capRefuse = createCapture();
+    assert.equal(await runCli(['-k', 't', 'history', 'restore', 'example.com', 'h1'], { ...capRefuse, interactive: false }), 1);
+    assert.match(capRefuse.getStderr(), /--yes/);
+    assert.equal(restoreCalls, 0);
+
+    // Terminal, answer no.
+    let question = '';
+    const capNo = createCapture();
+    const no = await runCli(['-k', 't', 'history', 'restore', 'example.com', 'h1'], {
+      ...capNo,
+      interactive: true,
+      prompt: async (q) => { question = q; return 'n'; },
+    });
+    assert.equal(no, 1);
+    assert.match(question, /Restore example\.com to serial 2026121001 saved at/);
+    assert.match(capNo.getStdout(), /since this version, which restoring undoes/);
+    assert.match(capNo.getStdout(), /~ www\.example\.com\. A\n {6}now: +300 192\.0\.2\.2\n {6}this version: 300 192\.0\.2\.1/);
+    assert.equal(restoreCalls, 0);
+
+    // Terminal, answer yes.
+    const capYes = createCapture();
+    assert.equal(await runCli(['-k', 't', 'history', 'restore', 'example.com', 'h1'], { ...capYes, interactive: true, prompt: async () => 'y' }), 0);
+    assert.equal(restoreCalls, 1);
+    assert.match(capYes.getStdout(), /Restored 'example\.com'/);
+
+    // --yes without a terminal.
+    const capFlag = createCapture();
+    assert.equal(await runCli(['-k', 't', 'history', 'restore', 'example.com', 'h1', '--yes'], { ...capFlag, interactive: false }), 0);
+    assert.equal(restoreCalls, 2);
+
+    // 409 and 403 become plain sentences.
+    restoreStatus = 409;
+    const cap409 = createCapture();
+    assert.equal(await runCli(['-k', 't', 'history', 'restore', 'example.com', 'h1', '-y'], cap409), 1);
+    assert.match(cap409.getStderr(), /no records/);
+    restoreStatus = 403;
+    const cap403 = createCapture();
+    assert.equal(await runCli(['-k', 't', 'history', 'restore', 'example.com', 'h1', '-y'], cap403), 1);
+    assert.match(cap403.getStderr(), /not included in your package/);
   } finally {
     globalThis.fetch = originalFetch;
   }

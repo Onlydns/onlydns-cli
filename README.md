@@ -161,7 +161,24 @@ onlydns records remove example.com --name api --type A --value 192.0.2.1
 
 # Remove an entire record
 onlydns records remove example.com --name www --type A
+
+# Create, modify and delete several records in one all-or-nothing request.
+# The file is a JSON array of changes; use --file - to read standard input.
+onlydns records patch example.com --file changes.json
 ```
+
+`changes.json`:
+
+```json
+[
+  {"action": "create", "name": "api", "type": "A", "ttl": 300, "records": ["192.0.2.1"]},
+  {"action": "modify", "name": "www", "type": "A", "ttl": 60},
+  {"action": "delete", "name": "old", "type": "CNAME"}
+]
+```
+
+`create` needs `ttl` and `records`. `modify` takes `ttl`, `records` or both;
+`records` replaces all values. `delete` removes the whole record set.
 
 ### 3. Zone History
 

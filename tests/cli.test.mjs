@@ -76,12 +76,12 @@ test('CLI shows version on --version or -V', async () => {
   const cap = createCapture();
   const code = await runCli(['--version'], cap);
   assert.equal(code, 0);
-  assert.match(cap.getStdout(), /@onlydns\/cli 1\.2\.0/);
+  assert.match(cap.getStdout(), /@onlydns\/cli 1\.3\.0/);
 
   const cap2 = createCapture();
   const code2 = await runCli(['-V'], cap2);
   assert.equal(code2, 0);
-  assert.match(cap2.getStdout(), /@onlydns\/cli 1\.2\.0/);
+  assert.match(cap2.getStdout(), /@onlydns\/cli 1\.3\.0/);
 });
 
 test('CLI shows help on --help or missing command', async () => {
@@ -1046,5 +1046,49 @@ test('CLI history restore asks for confirmation and refuses without a terminal',
     assert.match(cap403.getStderr(), /not included in your package/);
   } finally {
     globalThis.fetch = originalFetch;
+  }
+});
+
+test('CLI records patch: file, standard input and invalid input', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'onlydns-test-patch-'));
+  const file = path.join(dir, 'changes.json');
+  const originalFetch = globalThis.fetch;
+  const requests = [];
+  try {
+    globalThis.fetch = async (url, opts) => {
+      requests.push({ url, method: opts.method, body: JSON.parse(opts.body) });
+      return { status: 204, ok: true, text: async () => '' };
+    };
+    const changes = [
+      { action: 'create', name: 'api', type: 'A', ttl: 300, records: ['192.0.2.1'] },
+      { action: 'delete', name: 'old', type: 'CNAME' },
+    ];
+    const run = (fileArg, cap) => runCli(['-k', 'mock_token', 'records', 'patch', 'example.com', ...fileArg], cap);
+
+    fs.writeFileSync(file, JSON.stringify(changes));
+    const cap = createCapture();
+    assert.equal(await run(['--file', file], cap), 0);
+    assert.match(cap.getStdout(), /Applied 2 change\(s\) to 'example\.com'/);
+    assert.equal(requests[0].method, 'PATCH');
+    assert.match(requests[0].url, /\/dns\/example\.com\/records$/);
+    assert.deepEqual(requests[0].body, [
+      { action: 'create', name: 'api.example.com.', type: 'A', ttl: 300, records: ['192.0.2.1'] },
+      { action: 'delete', name: 'old.example.com.', type: 'CNAME' },
+    ]);
+
+    assert.equal(await run(['-f', '-'], { ...createCapture(), readStdin: async () => JSON.stringify(changes) }), 0);
+    assert.deepEqual(requests[1].body, requests[0].body);
+
+    // Refused without a request
+    assert.equal(await run([], createCapture()), 2);
+    assert.equal(await run(['--file', path.join(dir, 'missing.json')], createCapture()), 2);
+    for (const content of ['nope', '[]', '{"action":"delete"}', '[{"action":"delete","type":"A"}]']) {
+      fs.writeFileSync(file, content);
+      assert.equal(await run(['--file', file], createCapture()), 2, content);
+    }
+    assert.equal(requests.length, 2);
+  } finally {
+    globalThis.fetch = originalFetch;
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

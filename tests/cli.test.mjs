@@ -257,7 +257,7 @@ test('CLI records commands: list, find with substring matching, add, update, rem
           json: async () => mockRecords,
         };
       }
-      if (opts?.method === 'PUT' && url.includes('/dns/example.com/records')) {
+      if (opts?.method === 'PATCH' && url.includes('/dns/example.com/records')) {
         return {
           status: 200,
           ok: true,

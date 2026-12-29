@@ -5,6 +5,9 @@
  * domain, DNS record, zone history, DNSSEC, and TSIG management.
  */
 
+import { readFile } from 'node:fs/promises';
+import { text as readStream } from 'node:stream/consumers';
+
 import {
   OnlyDNSClient,
   OnlyDNSError,
@@ -19,6 +22,7 @@ import {
 import type {
   DNSHistoryPoint,
   DNSRecord,
+  DNSRecordChange,
   RecordDiff,
   DNSSECStatus,
   TsigKey,
@@ -50,6 +54,8 @@ export interface CliOptions {
   interactive?: boolean;
   /** Ask a question and return the answer (default: read a line from stdin). */
   prompt?: (question: string) => Promise<string>;
+  /** Read all of standard input, for --file - (default: process.stdin). */
+  readStdin?: () => Promise<string>;
 }
 
 export interface ParsedArgs {
@@ -65,7 +71,7 @@ export interface ParsedArgs {
   version: boolean;
 }
 
-const CLI_VERSION = '1.2.0';
+const CLI_VERSION = '1.3.0';
 
 function getOut(opts?: CliOptions): (msg: string) => void {
   return opts?.stdout || ((msg: string) => console.log(msg));
@@ -315,7 +321,7 @@ export async function cmdRecords(args: ParsedArgs, opts?: CliOptions): Promise<n
   const action = args.action;
 
   if (!action) {
-    err('Error: Please specify a records action (list, add, update, remove, find). Usage: onlydns records <action> <domain> [options]');
+    err('Error: Please specify a records action (list, add, update, remove, patch, find). Usage: onlydns records <action> <domain> [options]');
     return 2;
   }
 
@@ -518,7 +524,44 @@ export async function cmdRecords(args: ParsedArgs, opts?: CliOptions): Promise<n
     return 0;
   }
 
-  err(`Error: Unknown records action '${action}'. Available actions: list, add, update, remove, find`);
+  if (action === 'patch') {
+    const file = args.options.file as string | undefined;
+    if (!file) {
+      err('Error: --file (-f) is required. Usage: onlydns records patch <domain> --file <changes.json> (or - for standard input)');
+      return 2;
+    }
+
+    let changes: DNSRecordChange[];
+    try {
+      const text = file === '-' ? await (opts?.readStdin ?? (() => readStream(process.stdin)))() : await readFile(file, 'utf8');
+      changes = JSON.parse(text);
+    } catch (e: unknown) {
+      err(`Error: Cannot read changes from '${file}': ${e instanceof Error ? e.message : String(e)}`);
+      return 2;
+    }
+    if (!Array.isArray(changes) || changes.length === 0 || !changes.every((c) => c && typeof c === 'object' && !Array.isArray(c))) {
+      err('Error: The file must contain a JSON array with at least one change.');
+      return 2;
+    }
+    // The SDK completes names to full host names, so a missing name would mean the zone apex.
+    const unnamed = changes.findIndex((c) => typeof c.name !== 'string' || c.name.trim() === '');
+    if (unnamed !== -1) {
+      err(`Error: Change ${unnamed} has no name. Use "@" for the domain itself.`);
+      return 2;
+    }
+
+    await client.patchRecords(cleanDomain, changes);
+
+    if (args.json) {
+      out(JSON.stringify({ status: 'ok', action: 'patched', domain: cleanDomain, changes }, null, 2));
+    } else {
+      out(`Applied ${changes.length} change(s) to '${cleanDomain}':`);
+      for (const c of changes) out(`  ${c.action} ${c.name} ${c.type}`);
+    }
+    return 0;
+  }
+
+  err(`Error: Unknown records action '${action}'. Available actions: list, add, update, remove, patch, find`);
   return 2;
 }
 
@@ -1460,6 +1503,17 @@ export function parseArgs(rawArgs: string[]): ParsedArgs {
       continue;
     }
 
+    if (arg === '--file' || arg === '-f') {
+      result.options.file = rawArgs[i + 1];
+      i += 2;
+      continue;
+    }
+    if (arg.startsWith('--file=')) {
+      result.options.file = arg.slice('--file='.length);
+      i++;
+      continue;
+    }
+
     if (arg === '--algo' || arg === '-a') {
       result.options.algo = rawArgs[i + 1];
       i += 2;
@@ -1708,7 +1762,7 @@ commands:
   }
 
   if (command === 'records') {
-    return `usage: onlydns records [-h] {list,add,update,remove,find} ...
+    return `usage: onlydns records [-h] {list,add,update,remove,patch,find} ...
 
 DNS record management commands
 
@@ -1718,6 +1772,8 @@ commands:
   add                 Add or append values to a DNS record
   update              Replace/update all values and TTL of a DNS record
   remove              Remove an entire DNS record or a specific value from it
+  patch               Create, modify and delete several records in one all-or-nothing request
+                      (--file <changes.json>, or --file - for standard input)
 `;
   }
 
@@ -1837,7 +1893,7 @@ options:
 
 commands:
   domains               Domain management (list, create)
-  records               DNS record management (list, add, update, remove, find)
+  records               DNS record management (list, add, update, remove, patch, find)
   history               Zone history (list, show, diff, restore)
   dnssec                DNSSEC management (status, enable, disable)
   tsig                  TSIG key management (list, create, get, set-permissions, clear)
